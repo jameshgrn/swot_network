@@ -1,0 +1,18 @@
+[tool.poetry]
+name = "swot-network"
+version = "0.1.0"
+description = ""
+authors = ["Jake Gearon <jake.gearon@gmail.com>"]
+readme = "README.md"
+
+[tool.poetry.dependencies]
+python = ">=3.11,<4.0"
+networkx = "^3.5"
+geopandas = "^1.1.1"
+duckdb = "^1.4.0"
+matplotlib = "^3.10.6"
+
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

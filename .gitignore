@@ -1,0 +1,7 @@
+data/
+.whisper/
+.venv/
+.history/
+output/
+.DS_Store
+poetry.lock
