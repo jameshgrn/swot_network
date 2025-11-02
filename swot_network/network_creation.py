@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 from typing import Dict, Any
 
 
-def load_sword_data(data_dir: str = "data") -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
+def load_sword_data(data_dir: str = "data", continent = 'oc', include_nodes = False) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
     """
     Load SWORD reach and node data from geopackage files.
     
@@ -17,15 +17,19 @@ def load_sword_data(data_dir: str = "data") -> tuple[gpd.GeoDataFrame, gpd.GeoDa
         Tuple of (reaches_gdf, nodes_gdf)
     """
     # Load reaches data
-    reaches_file = f"{data_dir}/oc_sword_reaches_v17b.gpkg"
+    reaches_file = f"{data_dir}/{continent}_sword_reaches_v17b.gpkg"
     reaches_gdf = gpd.read_file(reaches_file)
     
     # Load nodes data  
-    nodes_file = f"{data_dir}/oc_sword_nodes_v17b.gpkg"
-    nodes_gdf = gpd.read_file(nodes_file)
+    nodes_file = f"{data_dir}/{continent}_sword_nodes_v17b.gpkg"
+    if include_nodes == True:
+        nodes_gdf  = gpd.read_file(nodes_file)
+        print(f"Nodes data shape: {nodes_gdf.shape}")
+    else:
+        nodes_gdf = 1
     
-    print(f"Reaches data shape: {reaches_gdf.shape}")
-    print(f"Nodes data shape: {nodes_gdf.shape}")
+    print(f"Reaches data shape ({continent}): {reaches_gdf.shape}")
+
     
     return reaches_gdf, nodes_gdf
 
@@ -289,6 +293,9 @@ def plot_network(network: nx.DiGraph, reaches_gdf: gpd.GeoDataFrame, max_nodes: 
     
     # Draw edges
     nx.draw_networkx_edges(subgraph, pos, edge_color='blue', arrows=True, arrowsize=10, ax=ax1)
+
+    # Draw only node labels
+    nx.draw_networkx_labels(subgraph, pos, font_size=6, font_weight="bold")
     
     ax1.set_title(f"Network Topology\n{len(subgraph.nodes)} nodes, {len(subgraph.edges)} edges")
     ax1.set_aspect('equal')
@@ -336,7 +343,7 @@ if __name__ == "__main__":
     print("="*60)
     
     # Load data
-    reaches_gdf, nodes_gdf = load_sword_data()
+    reaches_gdf, nodes_gdf = load_sword_data(data_dir='/Users/6256481/Desktop/PhD_icloud/USA UNC/work/data')
     
     print(f"\nReaches columns: {list(reaches_gdf.columns)}")
     print(f"\nSample reach data:")
@@ -530,8 +537,23 @@ if __name__ == "__main__":
     print("SAVING AND PLOTTING NETWORK")
     print("="*60)
     
-    network_to_geopackage(junction_network, reaches_gdf, "output/sword_network.gpkg")
+    # network_to_geopackage(junction_network, reaches_gdf, "output/sword_network.gpkg")
     
     # Plot network
     print(f"\nPlotting network...")
     plot_network(junction_network, reaches_gdf)
+
+    # 1. Find junctions (degree > 2)
+    junctions = [node for node, deg in junction_network.degree() if deg > 2]
+
+    # 2. Find cycles
+    cycles = list(nx.simple_cycles(junction_network))  # returns list of lists (nodes in each cycle)
+
+    # Print results
+    print("Junctions (degree > 2):", len(junctions))
+    print("Cycles found:", cycles)
+
+    UG = junction_network.to_undirected()
+
+
+    print(len(list(nx.cycle_basis(UG))))

@@ -1,0 +1,859 @@
+### Option A: Query the NA subset outputs (fastest)
+import duckdb
+import pandas as pd
+import geopandas as gpd
+
+
+import warnings
+import os
+import numpy as np
+from math import hypot
+from tqdm import tqdm
+
+import statsmodels.formula.api as smf
+
+# collapse_multigraph.py
+import pickle
+import math
+from collections import defaultdict
+
+import networkx as nx
+
+
+from SWORD_graph import load_sword_data
+
+# -----------------------------
+# open SWOT files
+# -----------------------------
+def open_SWOT_files(node_ids, directory, uncertainty_threshold = None):
+    con = duckdb.connect(":memory:")
+    uncertainty_threshold = 0.25
+    # --- Find by node_id ---
+    node_df = pd.DataFrame({"node_id": node_ids})
+    node_df['node_id'] = node_df['node_id'].astype('str')
+    con.register("node_ids", con.from_df(node_df))  # <-- FIXED
+
+    ########
+    # filter for threshold
+    # filter out duplicate rows
+    if uncertainty_threshold is not None:
+        q1 = f"""
+        SELECT DISTINCT CAST(reach_id AS BIGINT) AS reach_id, CAST(node_id AS BIGINT) AS node_id, time_str, wse_sm, wse_sm_u, cycle, pass, width, width_u
+        FROM read_parquet('{directory}data/SWOT/*_na_subset.parquet')
+        WHERE node_id IN (SELECT node_id FROM node_ids)
+        ORDER BY node_id, t_start
+        """
+    else:
+        q1 = f"""
+        SELECT DISTINCT CAST(reach_id AS BIGINT) AS reach_id, CAST(node_id AS BIGINT) AS node_id, time_str, wse_sm, wse_sm_u, cycle, pass, width, width_u
+        FROM read_parquet('{directory}data/SWOT/*_na_subset.parquet')
+        WHERE node_id IN (SELECT node_id FROM node_ids) AND wse_sm_u <= {uncertainty_threshold}
+        ORDER BY node_id, t_start
+        """
+
+    df_nodes_in = con.execute(q1).df()
+    df_nodes_in['cyclePass'] = df_nodes_in.groupby(['cycle', 'pass']).ngroup()
+    return df_nodes_in
+
+# -----------------------------
+# Calculate relative distance from junction to SWORD nodes
+# -----------------------------
+def transform_to_single_junction_value(d):
+    # Rows where both distances exist → we will duplicate
+    both_mask = d["dist_to_start_junction"].notna() & d["dist_to_end_junction"].notna()
+
+    # --- Create "start" version
+    start_df = d.copy()
+    start_df["junction_id"] = start_df["section_start_junction"]
+    start_df["distance"] = start_df["dist_to_start_junction"]
+
+    # --- Create "end" version
+    end_df = d.copy()
+    end_df["junction_id"] = end_df["section_end_junction"]
+    end_df["distance"]    = end_df["dist_to_end_junction"]
+
+    # Keep only the relevant subset of columns
+    cols_to_keep = [
+        "junction_id",
+        "section_id",
+        'reach_id',
+        "node_id",
+        "distance",
+    ]
+
+    # Combine:
+    # - both start and end rows for sections that have both
+    # - only one side for those that have NaN on the other
+    combined = pd.concat([
+        start_df.loc[d["dist_to_start_junction"].notna(), cols_to_keep],
+        end_df.loc[d["dist_to_end_junction"].notna(), cols_to_keep]
+    ], ignore_index=True)
+
+    return combined
+
+def node_junction_distance(dfNode, dfEdge, nodes_gdf):
+    
+    # pre-processing
+    dn = dfNode.copy()
+    dn = dn[['reach_id', 'node_id', 'node_len', 'dist_out', 'x', 'y']]
+
+    de = dfEdge.copy()
+    de = de[['reach_id', 'path_seg', 'path_start_node', 'path_end_node']]
+    de = de.rename(columns = {'path_seg': 'section_id', 'path_start_node':'section_start_junction', 'path_end_node':'section_end_junction'})
+    de = de[['reach_id', 'section_id', 'section_start_junction', 'section_end_junction']]
+
+    dj = nodes_gdf.copy()
+    dj = dj.rename(columns = {'node_id':'junction_id', 'node_type':'junction_type'})
+    dj = dj[['junction_id', 'junction_type', 'geometry']].copy()
+    dj['x_j'] = dj['geometry'].x
+    dj['y_j'] = dj['geometry'].y
+    dj = dj.drop('geometry', axis = 1)
+    
+    
+
+    d = dn.merge(de, on = 'reach_id', how = 'left')
+    d = d.merge(dj, left_on = 'section_start_junction', right_on = 'junction_id', how = 'left')\
+        .drop('junction_id', axis = 1).rename(columns = {'junction_type':'section_start_junction_type', 'x_j':'section_start_junction_x', 'y_j':'section_start_junction_y'})
+    d = d.merge(dj, left_on = 'section_end_junction', right_on = 'junction_id', how = 'left')\
+        .drop('junction_id', axis = 1).rename(columns = {'junction_type':'section_end_junction_type', 'x_j':'section_end_junction_x', 'y_j':'section_end_junction_y'})
+    
+
+    # get distance to junction for start and end junction
+
+    # Initialize result columns
+    d["dist_to_start_junction"] = np.nan
+    d["dist_to_end_junction"] = np.nan
+
+
+    for section_id, grp in d.groupby("section_id"):
+        idx = grp.index
+
+        # Skip if the group has no variation in dist_out (e.g., single node)
+        if grp["dist_out"].nunique() == 0:
+            continue
+
+        # Endpoints in this section (by dist_out)
+        min_idx = grp["dist_out"].idxmin()
+        max_idx = grp["dist_out"].idxmax()
+        min_row = grp.loc[min_idx]
+        max_row = grp.loc[max_idx]
+
+        # Junction metadata
+        start_type = grp["section_start_junction_type"].iloc[0]
+        end_type   = grp["section_end_junction_type"].iloc[0]
+        sx, sy = grp["section_start_junction_x"].iloc[0], grp["section_start_junction_y"].iloc[0]
+        ex, ey = grp["section_end_junction_x"].iloc[0],   grp["section_end_junction_y"].iloc[0]
+
+        start_base = None
+        end_base = None
+        start_node = None
+        end_node = None
+
+        # If both are Junctions: decide mapping once using the start junction
+        if start_type == "Junction" and end_type == "Junction":
+            d_start_min = hypot(min_row["x"] - sx, min_row["y"] - sy)
+            d_start_max = hypot(max_row["x"] - sx, max_row["y"] - sy)
+
+            if d_start_min <= d_start_max:
+                # min endpoint is closer to START → max endpoint must be END
+                start_base = min_row["dist_out"]
+                end_base   = max_row["dist_out"]
+                start_node = min_row["node_id"]
+                end_node   = max_row["node_id"]
+            else:
+                # max endpoint is closer to START → min endpoint must be END
+                start_base = max_row["dist_out"]
+                end_base   = min_row["dist_out"]
+                start_node = max_row["node_id"]
+                end_node   = min_row["node_id"]
+
+        # Only START is a Junction → pick the nearer endpoint to START
+        elif start_type == "Junction" and end_type != "Junction":
+            d_start_min = hypot(min_row["x"] - sx, min_row["y"] - sy)
+            d_start_max = hypot(max_row["x"] - sx, max_row["y"] - sy)
+            if d_start_min <= d_start_max:
+                start_base = min_row["dist_out"]; start_node = min_row["node_id"]
+            else:
+                start_base = max_row["dist_out"]; start_node = max_row["node_id"]
+
+        # Only END is a Junction → pick the nearer endpoint to END
+        elif end_type == "Junction" and start_type != "Junction":
+            d_end_min = hypot(min_row["x"] - ex, min_row["y"] - ey)
+            d_end_max = hypot(max_row["x"] - ex, max_row["y"] - ey)
+            if d_end_min <= d_end_max:
+                end_base = min_row["dist_out"]; end_node = min_row["node_id"]
+            else:
+                end_base = max_row["dist_out"]; end_node = max_row["node_id"]
+
+        # Neither is a Junction → nothing to do for this section
+        elif end_type == "Outlet":
+            end_base = min_row["dist_out"]; end_node = min_row["node_id"]
+
+        # Write relative distances (only where applicable)
+        if start_base is not None:
+            d.loc[idx, "dist_to_start_junction"] = abs(grp["dist_out"] - start_base)
+            # d.loc[idx, "closest_start_node_id"] = start_node
+        if end_base is not None:
+            d.loc[idx, "dist_to_end_junction"]   = abs(grp["dist_out"] - end_base)
+            # d.loc[idx, "closest_end_node_id"] = end_node
+    
+    d = transform_to_single_junction_value(d)
+    d['section_node_size'] = d.groupby(["junction_id", "section_id"])["node_id"].transform("size")
+
+    return d
+
+# -----------------------------
+# Transform SWOT slopes
+# -----------------------------
+def add_end_rows(df):  
+    newGraph_expanded = df.copy()
+    # Count how many rows exist per section_id
+    section_counts = df['section_id'].value_counts()
+
+    # Identify section_ids that appear only once
+    single_sections = section_counts[section_counts == 1].index
+    for endType in ['Head_water', 'Outlet']:
+        if endType == 'Head_water':
+            pathType = 'path_start_type'
+            pathNode = 'path_start_node'
+        else:
+            pathType = 'path_end_type'
+            pathNode = 'path_end_node'
+        # 3. Filter only Head_water or Outlet rows for those sections
+        rows_to_mirror = df[
+            (df['section_id'].isin(single_sections)) &
+            (df[pathType] == endType)
+            ].copy()
+
+        # 2. Create their "mirror" version
+        mirrored = rows_to_mirror.copy()
+
+        # Reverse the direction and slope values
+        mirrored['slope']  = -mirrored['slope']
+        mirrored['slopeF'] = 1 - mirrored['slopeF']
+
+        # 6️⃣ Update junction_id logic
+        # If original is Head_water, mirrored junction_id = path_start_node
+        mirrored.loc[rows_to_mirror[pathType] == endType, 'junction_id'] = rows_to_mirror[pathNode].values
+
+        # # If original is Outlet, mirrored junction_id = path_end_node
+        # mirrored.loc[rows_to_mirror['path_end_type'] == 'Outlet', 'junction_id'] = rows_to_mirror['path_end_node'].values
+
+        # Optional: mark mirrored rows
+        mirrored['mirrored'] = True
+
+        # 3. Append these new rows back to the original DataFrame
+        newGraph_expanded = pd.concat([newGraph_expanded, mirrored], ignore_index=True)
+
+        newGraph_expanded = newGraph_expanded.sort_values('mirrored').drop_duplicates(subset = ['junction_id', 'section_id'], keep = 'last')
+
+    return newGraph_expanded
+
+def identify_up_down_network_nodes(df):
+    # Split into two temporary DataFrames based on slope sign
+    df_up   = df.loc[(df['slope'] < 0)]
+    df_down = df.loc[(df['slope'] > 0), ['section_id', 'junction_id', 'slope']]
+
+    # Rename columns to clarify meaning
+    df_up   = df_up.rename(columns={'junction_id': 'upstream_node', 'slope': 'UD_slope'})
+    df_down = df_down.rename(columns={'junction_id': 'downstream_node', 'slope': 'DU_slope'})
+
+    # Merge them back on section_id
+    merged = pd.merge(df_up, df_down, on='section_id', how='outer')
+
+    # Handle NaN slope sections
+    df_nan = df.loc[df['slope'].isna(), ['section_id', 'junction_id', 'confidence', 'area','distance','slopeF', 'SE', 'convergence', 'slopeP']] 
+    
+    # For NaN slopes: assume first is upstream, second is downstream
+    df_nan_up   = df_nan.groupby('section_id').nth(0).rename(columns={'junction_id': 'upstream_node'})
+
+    df_nan_down = df_nan.groupby('section_id').nth(1).rename(columns={'junction_id': 'downstream_node'})
+    df_nan_merged = pd.merge(df_nan_up, df_nan_down[['section_id', 'downstream_node']], on='section_id', how='outer').reset_index()
+
+    # Combine with NaN-based merged data
+    merged = pd.concat([merged, df_nan_merged], ignore_index=True)
+
+    # Optional: Reorder columns
+    # Columns to move to the front, in desired order
+    cols_to_front = ['section_id', 'upstream_node', 'downstream_node']
+
+    # Reorder columns: bring selected ones to the front, keep the rest as is
+    new_order = cols_to_front + [col for col in merged.columns if col not in cols_to_front]
+    merged = merged[new_order]
+
+    merged = merged.drop(merged[(merged['downstream_node'] == merged['upstream_node']) & (merged['mirrored'] == True)].index)
+    return merged
+
+# -----------------------------
+# SWOT Linear Mixed Effects slope calculation
+# -----------------------------
+def rescale_fixed_effects(res, x_scaled_name, x_mean, x_std, z=1.96):
+    """
+    Rescale fixed effects from a MixedLM fitted on x_scaled = (x - mean)/std
+    and compute SE and 95% CI for intercept and slope in original x units.
+    
+    Handles tiny negative variances due to numerical issues.
+    
+    Parameters:
+        res: fitted MixedLMResults
+        x_scaled_name: name of the scaled predictor
+        x_mean: mean of original predictor
+        x_std: std of original predictor
+        z: z-score for confidence interval (default 1.96 for 95% CI)
+        
+    Returns:
+        dict with rescaled beta, intercept, SEs, and 95% CIs
+    """
+    
+    def safe_sqrt(var, tol=1e-12, name=""):
+        if var < 0:
+            if abs(var) < tol:
+                var = 0.0
+            else:
+                # warnings.warn(f"Variance for {name} is negative ({var}), results may be unreliable.")
+                var = np.nan
+        return np.sqrt(var)
+    
+    fe = res.fe_params
+    cov_fe = res.cov_params()  # covariance matrix of fixed effects
+    
+    # --- slope ---
+    b_s = fe[x_scaled_name]
+    var_b_s = cov_fe.loc[x_scaled_name, x_scaled_name]
+    se_b_s = safe_sqrt(var_b_s, name=f"slope {x_scaled_name}")
+    
+    beta_orig = b_s / x_std
+    se_beta_orig = se_b_s / x_std
+    ci_beta_orig = (beta_orig - z*se_beta_orig, beta_orig + z*se_beta_orig)
+    
+    # --- intercept ---
+    intercept_name = 'Intercept' if 'Intercept' in fe.index else fe.index[0]
+    alpha_s = fe[intercept_name]
+    
+    Var_alpha_s = cov_fe.loc[intercept_name, intercept_name]
+    Cov_alpha_beta = cov_fe.loc[intercept_name, x_scaled_name]
+    Var_beta_s = cov_fe.loc[x_scaled_name, x_scaled_name]
+    
+    alpha_orig = alpha_s - b_s * x_mean / x_std
+    Var_alpha_orig = Var_alpha_s + (x_mean / x_std)**2 * Var_beta_s - 2*(x_mean / x_std)*Cov_alpha_beta
+    se_alpha_orig = safe_sqrt(Var_alpha_orig, name="intercept")
+    ci_alpha_orig = (alpha_orig - z*se_alpha_orig, alpha_orig + z*se_alpha_orig)
+    
+    return {
+        'beta_orig': beta_orig,
+        'se_beta_orig': se_beta_orig,
+        'ci_beta_orig': ci_beta_orig,
+        'intercept_orig': alpha_orig,
+        'se_intercept_orig': se_alpha_orig,
+        'ci_intercept_orig': ci_alpha_orig
+    }
+
+def lme_tuning(D, center = False, scale = False, ignore_warnigs = True):
+
+
+    data = D.copy()
+    if center == True:
+        mu        = data['mu'].iloc[0]
+        data['x'] = (data['x'] - mu)
+    if scale == True:
+        s = data['s'].iloc[0]
+        data['x'] = data['x'] / s
+
+    # --- model tuning ---
+    modelSetup = [[1, '~1'], [1, '~x'], [2, '~1'], [2, '~x'], [2, '~x2'], [2, '~x+x2']]
+    complexity = np.array([0,1,2,3,3,4])
+    modelSetup = [[1, '~1'], [1, '~x']]
+    complexity = np.array([0,1])
+    aics, conv, modeldesign = np.zeros(len(modelSetup)), np.zeros(len(modelSetup), dtype = bool), np.zeros(len(modelSetup), dtype = object)
+
+    # for i,ms in enumerate(modelSetup):
+
+    #     if ms[0] == 1:
+    #         fixed = 'z ~ x'
+    #     else:
+    #         fixed = 'z ~ x + x2'
+    #     if ignore_warnigs:  # your condition here
+    #         with warnings.catch_warnings():
+    #             # warnings.simplefilter("ignore", category=ConvergenceWarning)
+    #             warnings.simplefilter("ignore")
+    #             model = smf.mixedlm(fixed, data, groups=data["time"], re_formula=ms[1])
+    #             fit = model.fit(reml=False)
+    #     else:
+    #         model = smf.mixedlm(fixed, data, groups=data["time"], re_formula=ms[1])
+    #         fit = model.fit(reml=False)
+
+    #     modeldesign[i] = model
+    #     aics[i] = float(fit.aic)
+    #     conv[i] = getattr(fit, "converged", None)
+    
+
+    # if all(conv ==False):
+    #     best_idx = 0
+    #     convergence = False
+    # else:
+    #     # select best performing model
+    #     modelSetup  = np.array(modelSetup)[conv]
+    #     scores      = aics[conv]
+    #     modeldesign = modeldesign[conv]
+    #     # Step 1: find the index of the minimum score
+    #     min_score_idx = np.argmin(scores)
+    #     min_score = scores[min_score_idx]
+
+    #     # Step 2: find candidates within 10 units of the minimum score
+    #     candidates = np.where(scores <= min_score + 10)[0]
+
+    #     # Step 3: among candidates, find the one with the lowest complexity
+    #     best_idx = candidates[np.argmin(complexity[candidates])]
+    #     convergence = True
+
+    if ignore_warnigs:  # your condition here
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            # Fit selected model with reml True
+            model = smf.mixedlm('z~x', data, groups=data["time"], re_formula='~x')# remove if using tuning
+            fit = model.fit(reml = True)
+            # fit = modeldesign[best_idx].fit(reml=True)
+    else:
+        model = smf.mixedlm('z~x', data, groups=data["time"], re_formula='~x') # remove if using tuning
+        fit = model.fit(reml = True)
+        # fit   = modeldesign[best_idx].fit(reml=True)
+
+    conv = getattr(fit, "converged", None)
+
+    return 1, '~x', conv, fit
+    # return int(modelSetup[best_idx][0]), str(modelSetup[best_idx][1]),convergence, fit
+
+def lme_results(degree,random_setting,fit, D, print_results = False):
+    xmean = D['distance'].mean()
+    xstd  = D['distance'].std()
+    re_dict = fit.random_effects
+
+    # fixed slope
+    beta_fixed = fit.fe_params["x"]
+    rescaled = rescale_fixed_effects(fit, x_scaled_name='x', x_mean=xmean, x_std=xstd)
+    pred_orig = (rescaled['beta_orig']*D['distance'].unique()) + rescaled['intercept_orig']
+
+    if random_setting != '~1':
+        # extract slope per group
+        group_slopes = {g: beta_fixed + re.iloc[1] for g, re in re_dict.items()}
+        group_slopes = pd.Series(group_slopes, name="slope")
+
+        # optionally sort
+        group_slopes = group_slopes.sort_values() / xstd
+        num_positive = (group_slopes > 0).sum()
+        num_negative = (group_slopes < 0).sum()
+        num_zero = (group_slopes == 0).sum()
+        num_frac = num_positive / (num_positive + num_negative)
+    else:
+        num_frac = np.nan
+    
+    
+    if print_results == True:
+        print(f'Positive slope fraction: {np.round(num_frac, 2)}, (Zero: {num_zero})')
+        print("Number of groups with positive slopes:", num_positive)
+        print("Number of groups with negative slopes:", num_negative)
+        print("Number of groups with slope zero:", num_zero)
+
+
+        print('Model Convergence: ', getattr(fit, "converged", None))
+        print("P-Values:")
+        print(fit.pvalues['x'])
+
+        # Rescale values:
+        
+
+        print(f"{'Slope (original units)':26s}: {rescaled['beta_orig']:<10.3e}| {'SE':7s}: {rescaled['se_beta_orig']:<10.3e}")
+        print(f"{'Slope CI 2.5%:':26s}: {rescaled['ci_beta_orig'][0]:<10.3e}| {'97.5%':7s}: {rescaled['ci_beta_orig'][1]:<10.3e}")
+
+        print(f"{'Intercept (original units)':26s}: {rescaled['intercept_orig']:<10.3e}| {'SE':7s}: {rescaled['se_intercept_orig']:<10.3e}")
+        print(f"{'Intercept CI 2.5%':26s}: {rescaled['ci_intercept_orig'][0]:<10.3e}| {'97.5%':7s}: {rescaled['ci_intercept_orig'][1]:<10.3e}")
+
+
+    # only returning linear slope and certainties
+    return rescaled['beta_orig'], rescaled['se_beta_orig'],fit.pvalues['x'], num_frac, pred_orig
+
+def junction_slope_calc(juns, df, directory, returndf = True, save = True):
+    grouped = df.groupby('junction_id')
+    
+    results = pd.DataFrame(columns=['junction_id', 'section_id', 'slope', 'SE', 'slopeP', 'slopeF'])
+    sections_seen = {}  # dictionary to map section_id -> row index in results
+
+    for jun in tqdm(juns):
+        # dt1 = dt.now()
+        A = grouped.get_group(jun)
+        
+        for s in A['section_id'].unique():
+
+            if s in sections_seen:
+                # reuse previous values
+                prev_idx       = sections_seen[s]
+                slope          = results.at[prev_idx, 'slope'] * -1
+                slopeSE        = results.at[prev_idx, 'SE']
+                slopeP         = results.at[prev_idx, 'slopeP']
+                slopeF         = 1 - results.at[prev_idx, 'slopeF']
+                distance       = results.at[prev_idx, 'distance']
+                convergence    = results.at[prev_idx, 'convergence']
+                random_effects = results.at[prev_idx, 'random_effects']
+            else:
+                B = A[A['section_id'] == s]
+                distance = B['distance'].max() 
+                # B =B[B['wse_sm_u'] < 0.25]
+                B = B[(B['pass_size'] > 3) &
+                    ~((B['pass_size'] <= 5) & (B['section_node_size'] > 30))]
+                
+                if B.shape[0] == 0:
+                    slope = slopeSE = slopeP = slopeF = convergence = random_effects = np.nan
+                else:
+                    B = B[~B['wse_sm'].isna()] # final check to make sure no Na values get checked
+                    degree, random_effects,convergence, fit  = lme_tuning(B, center = True, scale = True, ignore_warnigs=True)
+                    slope, slopeSE, slopeP, slopeF, pred     = lme_results(degree, random_effects, fit, B)
+                    
+            
+            # append results
+            new_row = pd.DataFrame([{
+                'junction_id': jun,
+                'section_id': s,
+                'slope': slope,
+                'SE': slopeSE,
+                'slopeP': slopeP,
+                'slopeF': slopeF,
+                'convergence': convergence,
+                'random_effects': random_effects,
+                'distance':distance
+            }])
+            if results.shape[0] == 0:
+                results = new_row
+            else:
+                results = pd.concat([results, new_row], ignore_index=True)
+
+            if s not in sections_seen:
+                sections_seen[s] = results.index[-1]
+    
+    if save == True:
+        results.to_csv(directory + f'output/{continent}_junction_slope_values.csv')
+    
+    if returndf == True:
+        return results
+    
+# -----------------------------
+# Change from MultiGraph to Graph
+# -----------------------------
+def detect_ud_keys(G):
+    """
+    Try to detect the upstream/downstream attribute keys from the graph's edges.
+    Fallbacks to 'upstream_node' / 'downstream_node' if not found.
+    """
+    cand_up   = ["upstream_node", "upstream", "up_node", "u_node"]
+    cand_down = ["downstream_node", "downstream", "down_node", "d_node"]
+
+    up_key   = None
+    down_key = None
+    for _, _, data in G.edges(data=True):
+        if up_key is None:
+            for k in cand_up:
+                if k in data:
+                    up_key = k
+                    break
+        if down_key is None:
+            for k in cand_down:
+                if k in data:
+                    down_key = k
+                    break
+        if up_key and down_key:
+            break
+
+    return up_key or "upstream_node", down_key or "downstream_node"
+
+def as_number(x):
+    """Best effort to turn x into a float; fallback to +inf if missing/invalid."""
+    try:
+        if x is None or (isinstance(x, float) and math.isnan(x)):
+            return float("inf")
+        return float(x)
+    except Exception:
+        return float("inf")
+
+def choose_min_distance(edge_dicts):
+    """Pick the edge dict with the smallest numeric 'distance' (inf if missing)."""
+    return min(edge_dicts, key=lambda e: as_number(e.get("distance", float("inf"))))
+
+def edges_agree_on_updown(edge_dicts, up_key, down_key):
+    """True if all edges share the same upstream & downstream values."""
+    ups = [e.get(up_key) for e in edge_dicts]
+    downs = [e.get(down_key) for e in edge_dicts]
+    return (len(set(ups)) == 1) and (len(set(downs)) == 1)
+
+def collapse_group(u, v, edge_datas, up_key, down_key):
+    """
+    Apply your rules to a list of parallel edges (attribute dicts).
+    Returns (attrs, case_label, chosen_key).
+    Rules:
+      - if only one of the two paths is confidence R: keep attributes of that edge
+      - if both U: keep attributes of edge with smallest 'distance'
+      - if both are R:
+          - if upstream_node and downstream_node are the same for both: keep smallest 'distance'
+          - else: set confidence U, upstream/downstream NaN, area 0.0, keep smallest 'distance'
+    """
+    # Normalize fields
+    for e in edge_datas:
+        # Ensure 'confidence' is present, default 'U'
+        conf = e.get("confidence", None)
+        e["confidence"] = "U" if conf is None else str(conf).upper()
+        # Ensure 'distance' exists for comparison
+        if "distance" not in e:
+            e["distance"] = float("inf")
+
+    Rs = [e for e in edge_datas if e["confidence"] == "R"]
+    Us = [e for e in edge_datas if e["confidence"] == "U"]
+
+    # Case 1: exactly one R
+    if len(Rs) == 1:
+        chosen = Rs[0]
+        case = "one_R_kept"
+        attrs = {k: v for k, v in chosen.items() if k != "_key"}
+        return attrs, case, chosen.get("_key")
+
+    # Case 2: all U (no R)
+    if len(Rs) == 0:
+        chosen = choose_min_distance(Us if Us else edge_datas)
+        case = "both_U_pick_min_distance" if len(edge_datas) == 2 else "all_U_pick_min_distance"
+        attrs = {k: v for k, v in chosen.items() if k != "_key"}
+        return attrs, case, chosen.get("_key")
+
+    # Case 3: two or more R
+    if edges_agree_on_updown(Rs, up_key, down_key):
+        chosen = choose_min_distance(Rs)
+        case = "both_R_agree_pick_min_distance" if len(edge_datas) == 2 else "multi_R_agree_pick_min_distance"
+        attrs = {k: v for k, v in chosen.items() if k != "_key"}
+        attrs["confidence"] = "R"  # keep R
+        return attrs, case, chosen.get("_key")
+    else:
+        # Disagree on upstream/downstream → demote to U, zero area, NaN up/down
+        chosen = choose_min_distance(edge_datas)
+        case = "both_R_disagree_demote_to_U"
+        attrs = {k: v for k, v in chosen.items() if k != "_key"}
+        attrs["confidence"] = "U"
+        attrs[up_key] = math.nan
+        attrs[down_key] = math.nan
+        attrs["area"] = 0.0
+        return attrs, case, chosen.get("_key")
+
+def multigraph_to_collapsed_graph(G, directory, continent):
+    """
+    Collapse a MultiGraph/MultiDiGraph into a simple Graph/DiGraph using the rules above.
+    Returns (H, summary_rows, up_key, down_key).
+    """
+    if not G.is_multigraph():
+        # Nothing to do; just convert to simple Graph/DiGraph
+        H = nx.DiGraph() if G.is_directed() else nx.Graph()
+        H.graph.update(G.graph)
+        H.add_nodes_from((n, G.nodes[n]) for n in G.nodes)
+        H.add_edges_from((u, v, d) for u, v, d in G.edges(data=True))
+        return H, [], "upstream_node", "downstream_node"
+
+    up_key, down_key = detect_ud_keys(G)
+
+    H = nx.DiGraph() if G.is_directed() else nx.Graph()
+    H.graph.update(G.graph)
+    H.add_nodes_from((n, G.nodes[n]) for n in G.nodes)
+
+    # Group edges by node pair (respecting direction for DiGraph)
+    groups = defaultdict(list)
+    if G.is_directed():
+        for u, v, k, d in G.edges(keys=True, data=True):
+            groups[(u, v)].append({**d, "_key": k})
+    else:
+        for u, v, k, d in G.edges(keys=True, data=True):
+            if isinstance(u, float):
+                print('U', u, v)
+            if isinstance(v, float):
+                print('V', v, u)
+            a, b = (u, v) if u <= v else (v, u)
+            groups[(a, b)].append({**d, "_key": k})
+
+    summary_rows = []
+    for (u, v), ds in groups.items():
+        if len(ds) == 1:
+            chosen = ds[0]
+            H.add_edge(u, v, **{k: v for k, v in chosen.items() if k != "_key"})
+            summary_rows.append({
+                "u": u,
+                "v": v,
+                "parallel_count": 1,
+                "case": "single_edge_copy",
+                "chosen_key": chosen.get("_key"),
+                "final_confidence": chosen.get("confidence"),
+                "final_distance": chosen.get("distance"),
+            })
+            continue
+
+        attrs, case, chosen_key = collapse_group(u, v, ds, up_key, down_key)
+        H.add_edge(u, v, **attrs)
+        summary_rows.append({
+            "u": u,
+            "v": v,
+            "parallel_count": len(ds),
+            "case": case,
+            "chosen_key": chosen_key,
+            "final_confidence": attrs.get("confidence"),
+            "final_distance": attrs.get("distance"),
+        })
+
+    with open(directory + f"output/{continent}_slope_single.pkl", "wb") as f:
+        pickle.dump(H, f)
+    
+# -----------------------------
+# 
+# -----------------------------
+def merge_SWOT_node_distance(df_swot_nodes, dfNode, dfNetworkEdge, dfNetworkNode):
+    ################################################################
+    # compute distance from junction to node
+    dfNodeJunctionDistance = node_junction_distance(dfNode, dfNetworkEdge, dfNetworkNode)
+    
+    ################################################################
+    # Merge SWOT observations with SWORD nodes and 
+    df_swot_nodes = df_swot_nodes.merge(dfNodeJunctionDistance, how = 'outer', on = 'node_id')
+
+    df_swot_nodes['pass_size'] = (
+        df_swot_nodes
+        .groupby(['junction_id', 'section_id', 'cyclePass'])['junction_id']
+        .transform('size')
+    )
+
+    df_swot_nodes.loc[df_swot_nodes['pass_size'].isna(), 'pass_size'] = 0
+
+    df_swot_nodes['x']    = df_swot_nodes['distance']
+    df_swot_nodes['z']    = df_swot_nodes['wse_sm']
+    df_swot_nodes['time'] = df_swot_nodes['cyclePass']
+    df_swot_nodes['x2']   = df_swot_nodes['distance']**2
+
+    df_swot_nodes['mu'] = df_swot_nodes.groupby(['junction_id', 'section_id'])['distance'].transform('mean')
+    df_swot_nodes['s']  = df_swot_nodes.groupby(['junction_id', 'section_id'])['distance'].transform('std')
+    return df_swot_nodes
+# -----------------------------
+# Create Graph from slope SWORD Graph with SWOT slope information
+# -----------------------------
+def create_slopeGraph(dfTSingle, directory, continent):
+    
+    with open(directory + f'output/{continent}_MultiDirected.pkl', 'rb') as f:
+        DG = pickle.load(f)
+
+    
+    # Create a new MultiGraph
+    slopeGraph = nx.MultiGraph()
+    # Select which attributes you want to keep (for example 'attr1' and 'attr2')
+    attributes_to_keep = ['x', 'y', 'subnetwork_id', 'node_type']
+    for node, data in DG.nodes(data=True):
+        if data['node_type'] in ['Head_water', 'Outlet', 'Junction']:
+            filtered_data = {k: data[k] for k in attributes_to_keep if k in data}
+            slopeGraph.add_node(node, **filtered_data)
+
+
+    # Add edges with key = (junction_id, section_id) and other attributes
+    for _, row in dfTSingle.iterrows():
+        edge_key = row["section_id"]
+        edge_attr = row[['section_id', 'upstream_node', 'downstream_node', 'confidence', 'area', 'distance',
+                         'UD_slope', 'DU_slope','slopeF', 'SE', 'convergence', 'slopeP']].to_dict() # add distance
+        if edge_attr['confidence'] == 'U':
+            edge_attr['upstream_node'] = np.nan
+            edge_attr['downstream_node'] = np.nan
+        if edge_attr['distance'] == 0:
+            edge_attr['distance'] = 1
+        # else:
+        #     edge_attr['classification'] = 'R'
+        slopeGraph.add_edge(row["upstream_node"], row["downstream_node"], key=edge_key, **edge_attr)
+    return slopeGraph
+# -----------------------------
+# Merge SWOT slopes and SWORD dataframes
+# -----------------------------
+def merge_SWOT_SWORD(dfNetworkNode, dfNetworkEdge, dfSwotSlope, slopeFractionThreshold):
+        dfNetworkEdgeF = dfNetworkEdge[['reach_id', 'path_seg', 'path_start_node', 'path_end_node']] 
+        dfNetworkNodeF = dfNetworkNode[['node_id', 'node_type']]
+        
+        # Double merge Edges and Junctions to get start and end junctions
+        dfNetworkEdgeF = dfNetworkEdgeF.merge(dfNetworkNodeF[['node_id', 'node_type']], 
+                                            left_on = 'path_start_node', 
+                                            right_on = 'node_id', how = 'left').drop('node_id', axis = 1)
+        dfNetworkEdgeF = dfNetworkEdgeF.rename(columns = {'node_type':'path_start_type'})
+        
+        dfNetworkEdgeF = dfNetworkEdgeF.merge(dfNetworkNode, 
+                                            left_on = 'path_end_node', 
+                                            right_on = 'node_id', how = 'left').drop('node_id', axis = 1)
+        dfNetworkEdgeF = dfNetworkEdgeF.rename(columns = {'node_type':'path_end_type'})
+        dfNetworkEdgeF = dfNetworkEdgeF[['path_seg','path_start_type', 'path_end_type', 'path_end_node', 'path_start_node']].drop_duplicates()
+
+        # Merge SWORD Graph information with SWOT slopes
+        dfT = dfSwotSlope.merge(dfNetworkEdgeF[['path_seg','path_start_type', 'path_end_type', 'path_end_node', 'path_start_node']]
+                                , left_on = 'section_id', right_on = 'path_seg', how = 'left').drop('path_seg', axis = 1)
+
+
+        conditions = [
+            (dfT['convergence'] == False),
+            (dfT['slopeF'] < slopeFractionThreshold[0]) | (dfT['slopeF'] > slopeFractionThreshold[1])
+            ]
+        choices = ['U', 'R']
+        dfT['confidence'] = np.select(conditions, choices, default='U')
+
+
+        dfT['area'] = np.where(
+            dfT['confidence'] == 'U',
+            0,  # if unreliable, area = 0
+            0.5 * np.maximum(abs(dfT['slope']), 0) * dfT['distance']**2
+        )
+        return dfT
+
+# -----------------------------
+# main
+# -----------------------------
+if __name__ == "__main__":
+
+    directory = "/Users/6256481/Desktop/PhD_icloud/USA_UNC/work/"
+    continent = 'na'
+
+    slopeFractionThreshold = [0.4,0.6]
+    # Check if data/SWOT folder exists: Should contain SWORD data and SWOT data
+    folder_path = directory + "data/SWOT"
+    if not os.path.isdir(folder_path):
+        raise FileNotFoundError(f"Folder '{folder_path}' does not exist.")
+
+    ################################################################
+    # Open files
+    df, dfNode = load_sword_data(data_dir=directory + 'data', continent = continent, include_nodes = True)
+
+    dfNetworkNode = gpd.read_file(directory + f'output/{continent}_network_nodes.gpkg')
+    dfNetworkEdge = gpd.read_file(directory + f'output/{continent}_network_edges.gpkg')
+    
+
+    ################################################################
+    # Transform SWOT files
+    df_swot_nodes = open_SWOT_files(dfNode['node_id'].to_list(), directory, uncertainty_threshold = None)
+    df_swot_nodes = merge_SWOT_node_distance(df_swot_nodes, dfNode, dfNetworkEdge, dfNetworkNode)
+
+
+    ################################################################
+    # Calculate SWOT Junction slopes
+    swotSlopeFile = directory + f'output/{continent}_junction_slope_values.csv'
+    if os.path.exists(swotSlopeFile):
+        dfSwotSlope = pd.read_csv(swotSlopeFile)
+        print('Open SWOT files')
+    else:
+        juns        = df_swot_nodes['junction_id'].unique()
+        dfSwotSlope = junction_slope_calc(juns, df_swot_nodes, directory, returndf = True, save = True)
+
+    
+
+    ################################################################
+    # Calculate SWOT Junction slopes
+    dfT = merge_SWOT_SWORD(dfNetworkNode, dfNetworkEdge, dfSwotSlope, slopeFractionThreshold)
+
+    dfT       = add_end_rows(dfT)
+    dfTSingle = identify_up_down_network_nodes(dfT)
+
+    slopeGraph = create_slopeGraph(dfTSingle, directory, continent)
+    
+    with open(directory + f"output/{continent}_slope.pkl", "wb") as f:
+        pickle.dump(slopeGraph, f)
+
+    # Turn MultiGraph into Graph
+    multigraph_to_collapsed_graph(slopeGraph, directory, continent)
+
