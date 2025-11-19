@@ -35,6 +35,9 @@ from typing import Dict, Tuple, List, Hashable
 import pandas as pd
 import networkx as nx
 
+from collections import defaultdict
+
+
 try:
     import geopandas as gpd
     from shapely.geometry import Point, LineString
@@ -261,6 +264,22 @@ def export_outputs(D, outdir, phi, comp_results):
         nu,nv=D.nodes[u],D.nodes[v]
         geom=LineString([(nu.get("x"),nu.get("y")),(nv.get("x"),nv.get("y"))]) \
              if None not in (nu.get("x"),nu.get("y"),nv.get("x"),nv.get("y")) else None
+        
+        
+        if u == ed.get("upstream_node"):
+            slope = abs(ed.get("UD_slope", 0))
+            if ed.get("UD_slope", 0) < 0:
+                slopeF = ed.get("slopeF", 0) * -1
+            else:
+                slopeF = ed.get("slopeF", 0)
+        else:
+            slope = -abs(ed.get("UD_slope", 0))
+            if ed.get("UD_slope", 0) > 0:
+                slopeF = ed.get("slopeF", 0) * -1
+            else:
+                slopeF = ed.get("slopeF", 0)
+
+        D[u][v]['slope'] = slope
         erows.append({
             "u":u,"v":v,
             "phi":phi.get(u),
@@ -272,10 +291,9 @@ def export_outputs(D, outdir, phi, comp_results):
             "distance":ed.get("distance"),
             "geometry":geom,
             'section_id':ed.get("section_id"),
-            'UD_slope':ed.get("UD_slope"),
-            'DU_slope':ed.get("DU_slope"),
+            'slope':slope,
             'slopeP':ed.get("slopeP"),
-            'slopeF':ed.get("slopeF"),
+            'slopeF':slopeF,
             'SE':ed.get("SE"),
             'convergence':ed.get("convergence")
         })
@@ -297,11 +315,193 @@ def export_outputs(D, outdir, phi, comp_results):
     print("✅ Export complete")
     return gdfe
 
+# ------------------------------------------------
+# Map new reach directions to previous SWORD graph
+# ------------------------------------------------
+def get_first_u(edges):
+    target = None
+    for edge in edges:
+        if edge[3]['path_seg_pos'] == 0:
+            target = edge
+    if target is None:
+        raise TypeError('u not found')    
+    return target
+
+def update_node_labels_from_reach_ids(G: nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """
+    Update node labels in a MultiDiGraph so each node label becomes
+    a combination of the 'reach_id' values of all directly connected edges.
+
+    Rules:
+      - Graph must be a MultiDiGraph (raises ValueError otherwise)
+      - For each node:
+          * Collect 'reach_id' from both incoming and outgoing edges
+          * Sort the reach_ids and join with underscores, e.g., 1_2_5
+          * If no edges, label becomes 'isolated_<old_label>'
+      - Node labels are updated (relabelled), not stored as attributes.
+
+    Returns the same graph (modified in place).
+    """
+    if not isinstance(G, nx.MultiDiGraph):
+        raise ValueError("Graph must be a networkx.MultiDiGraph.")
+
+    mapping = {}
+    num_connected_reaches, up_reach, dn_reach = {}, {}, {}
+
+
+    for node in list(G.nodes()):
+        # Collect reach_ids from both incoming and outgoing edges
+        uprid, dnrid = set(), set()
+
+        for _, _, data in G.in_edges(node, data=True, keys=False):
+            rid = data.get("reach_id")
+            if isinstance(rid, int):
+                uprid.add(rid)
+             
+
+        for _, _, data in G.out_edges(node, data=True, keys=False):
+            rid = data.get("reach_id")
+            if isinstance(rid, int):
+                dnrid.add(rid)
+        reach_ids = uprid | dnrid
+        # Define new node label
+        if not reach_ids:
+            new_label = f"isolated_{node}"
+        else:
+            new_label = "-".join(str(rid) for rid in sorted(reach_ids))
+
+        mapping[node] = new_label
+        num_connected_reaches[new_label] = len(reach_ids)
+        up_reach[new_label] = list(uprid)
+        dn_reach[new_label] = list(dnrid)
+        
+    # Check for potential collisions and make labels unique
+    seen = {}
+    for old, new in list(mapping.items()):
+        if new in seen:
+            seen[new] += 1
+            mapping[old] = f"{new}__{seen[new]}"
+        else:
+            seen[new] = 0
+
+    # Relabel nodes in place
+    nx.relabel_nodes(G, mapping, copy=False)
+    
+    updateDict = {
+        'num_connected_reaches': num_connected_reaches,
+        'upstream_reach':up_reach,
+        'downstream_reach':dn_reach,
+    }
+    for attr_name, values in updateDict.items():
+        nx.set_node_attributes(G, values, attr_name)
+
+def update_edge_attributes_fast(G):
+    # --- Step 1. Precompute node→edge mappings ---
+    node_to_in_edges = {}
+    node_to_out_edges = {}
+
+    for u, v, k, data in G.edges(keys=True, data=True):
+        reach_id = data.get('reach_id')
+        if reach_id is None:
+            continue
+        # Incoming to v
+        node_to_in_edges.setdefault(v, []).append(reach_id)
+        # Outgoing from u
+        node_to_out_edges.setdefault(u, []).append(reach_id)
+
+    # --- Step 2. Write attributes explicitly via G[u][v][k] ---
+    for u, v, k, data in G.edges(keys=True, data=True):
+        r_id = data.get('reach_id')
+
+        rch_id_up = node_to_in_edges.get(u, [])
+        rch_id_dn = node_to_out_edges.get(v, [])
+        n_rch_up = len(rch_id_up)
+        n_rch_dn = len(rch_id_dn)
+
+        # ✅ Guaranteed in-place update
+        G[u][v][k].update({
+            'n_rch_up': n_rch_up,
+            'n_rch_dn': n_rch_dn,
+            'rch_id_up': rch_id_up,
+            'rch_id_dn': rch_id_dn,
+            'up_network_node': u,
+            'dn_network_node': v
+        })
+
+    # return G
+
+def map_new_directions(directory):
+    continent = directory[-2:]
+    short_dir = directory[:-2]
+    # Load graphs
+    with open(directory + f"/river_directed_refined.pkl", "rb") as f:
+        G_ref = pickle.load(f)
+
+    with open(short_dir + f"/{continent}_MultiDirected.pkl", "rb") as f:
+        DG = pickle.load(f)
+
+    for u, v, k in DG.edges(keys=True):
+        DG[u][v][k]['swot_direction_change'] = False
+
+    # --- 1. Build mapping from refined graph direction ---
+    ref_dir, slope_dir = {}, {}
+    for u, v, data in G_ref.edges(data=True):
+        seg = int(data["section_id"])
+        ref_dir[seg] = (u, v)  # direction in the refined graph itself
+        slope_dir[seg] = data['slope']
+
+    # --- 2. Collect all edges of each path_seg in na_MultiDirected ---
+    edges_by_seg = defaultdict(list)
+    for u, v, k, data in DG.edges(keys=True, data=True):
+        seg = data.get("path_seg")
+        if seg is not None:
+            edges_by_seg[seg].append((u, v, k, data))
+
+    # --- 3. Compare and flip where needed ---
+    for seg, (ref_u, ref_v) in ref_dir.items():
+        if seg not in edges_by_seg:
+            continue  # segment not found in NA graph
+
+        # Determine the current direction in na_MultiDirected
+        # Just look at the first edge (they should all go same way)
+        u0, v0, k0, d0 = get_first_u(edges_by_seg[seg])
+        # Compare with the refined direction
+
+
+        if u0 == ref_u:
+            continue
+        elif u0 == ref_v:
+            ####################################
+            # add multidirect check
+            ####################################
+            max_pos = max(e[3].get("path_seg_pos", 0) for e in edges_by_seg[seg])
+            for u, v, k, d in list(edges_by_seg[seg]):
+                DG.remove_edge(u, v, key=k)
+                new_d = d.copy()
+                new_d['swot_direction_change'] = True
+
+                new_d["path_seg_pos"] = max_pos - d.get("path_seg_pos", 0)
+                DG.add_edge(v, u, **new_d)
+        else:
+            print('ERROR Edge missing')
+    
+    for u,v,k,d in DG.edges(data =True,keys =True):
+        s = slope_dir.get(d['path_seg'], 0)
+        DG[u][v][k]['path_seg_slope'] = s
+    
+    # update network attributes
+    update_node_labels_from_reach_ids(DG)
+    update_edge_attributes_fast(DG)
+
+    # write PKL
+    with open(directory + f'/{continent}_MultiDirected_refined.pkl',"wb") as f:
+        pickle.dump(DG,f)
+
+    
 
 # ------------------------------------------------
 # Main
 # ------------------------------------------------
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--input_pkl",required=True)
@@ -358,8 +558,12 @@ def main():
                                            "r_direction_conflicts.csv"),
                               index=False)
 
+    map_new_directions(args.outdir)
+
     print("✅ φ+R refinement complete!")
     print("Outputs in",args.outdir)
+
+
 
 if __name__=="__main__":
     main()

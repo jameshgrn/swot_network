@@ -6,6 +6,8 @@ import math
 import os
 from math import hypot
 
+import argparse
+
 
 import itertools
 # --- Imports ---
@@ -20,8 +22,6 @@ from shapely.geometry import Point
 from tqdm import tqdm
 from datetime import datetime as dt
 
-# Custom modules
-from network_creation import load_sword_data
 
 # Plotting
 import plotly.graph_objects as go
@@ -52,11 +52,11 @@ def load_sword_data(data_dir: str = "data", continent = 'oc', include_nodes = Fa
         Tuple of (reaches_gdf, nodes_gdf)
     """
     # Load reaches data
-    reaches_file = f"{data_dir}/{continent}_sword_reaches_v17b.gpkg"
+    reaches_file = f"{data_dir}{continent}_sword_reaches_v17b.gpkg"
     reaches_gdf = gpd.read_file(reaches_file)
     
     # Load nodes data  
-    nodes_file = f"{data_dir}/{continent}_sword_nodes_v17b.gpkg"
+    nodes_file = f"{data_dir}{continent}_sword_nodes_v17b.gpkg"
     if include_nodes == True:
         nodes_gdf  = gpd.read_file(nodes_file)
         print(f"Nodes data shape: {nodes_gdf.shape}")
@@ -444,7 +444,7 @@ def create_edges(G, df, nodes_gdf):
 # -----------------------------
 # Turn network into geopackage
 # -----------------------------
-def create_network_nodes_gdf(G, save = True, save_name = '', explode = False, directory = ''):
+def create_network_nodes_gdf(G, save = True, filename = '', explode = False, directory = '', continent = ''):
     df_nodes = pd.DataFrame.from_dict(dict(G.nodes(data=True)), orient='index').reset_index()
     df_nodes = df_nodes.rename(columns={'index': 'node_id'})
     
@@ -454,10 +454,9 @@ def create_network_nodes_gdf(G, save = True, save_name = '', explode = False, di
 
 
     if save == True:
-        if save_name == '':
-            fileName = directory + f'output/{continent}_network_nodes.gpkg'
-        else:
-            fileName = directory + f'output/{continent}_network_nodes_{save_name}.gpkg'
+        assert filename, "To save file, filename cannot be an empty string"
+        
+        fileName = directory + f'output/{filename}.gpkg'
         gdf_nodes.to_file(fileName, driver = 'GPKG')
 
     if explode == True:
@@ -465,43 +464,70 @@ def create_network_nodes_gdf(G, save = True, save_name = '', explode = False, di
         gdf_nodes = gdf_nodes.explode("upstream_reach").reset_index(drop=True)
     return gdf_nodes
 
-def create_edges_gdf(G, df, edge_attrs=None, save = False, save_name = '', directory = ''):
-    if edge_attrs is None:
-        edge_attrs = ['reach_id']
-    else:
-        if isinstance(edge_attrs, list):
-            edge_attrs.append('reach_id')
-        else:
-            edge_attrs = ['reach_id', edge_attrs]
+def create_edges_gdf(G, dfGeom, directory, filename = '', save = True):
 
     edges_data = []
-    newCols = ['up_network_node', 'dn_network_node', 'parallel_path']
+    updateFromNetwork = ['up_network_node', 'dn_network_node', 'parallel_path']
     for u, v, k, attrs in G.edges(keys=True, data=True):
         edge_dict = {
-            newCols[0]: u,
-            newCols[1]: v,
-            newCols[2]: k
-        }
-        # Add selected edge attributes
-        for attr in edge_attrs:
+            updateFromNetwork[0]: u,
+            updateFromNetwork[1]: v,
+            updateFromNetwork[2]: k
+            }
+        # # Add selected edge attributes
+        for attr in attrs:
             edge_dict[attr] = attrs.get(attr)
         edges_data.append(edge_dict)
-    
-    edges_gdf = pd.DataFrame(edges_data)
 
-    checkCols = edge_attrs + newCols
-    for ea in checkCols:
-        if (ea != 'reach_id') & (ea in df.columns):
-            df.drop(ea, axis = 1, inplace=True)
+    dfNew = pd.DataFrame(edges_data)
+    if not all([elem in dfGeom.columns for elem in ['reach_id', 'geometry'] ]):
+        raise TypeError('Missing reach_id or geometry column. Needed for assigning gemoetries to network')
+    dfGeom = dfGeom[['reach_id', 'geometry']]
+    dfNew = dfNew.merge(dfGeom, on = 'reach_id', how = 'left')
+    dfNew = gpd.GeoDataFrame(dfNew, geometry='geometry', crs=dfGeom.crs)
 
-    dfEdge    = df.copy().merge(edges_gdf, how = 'left', on = 'reach_id')
     if save == True:
-        if save_name == '':
-            fileName = directory + f'output/{continent}_network_edges.gpkg'
-        else:
-            fileName = directory + f'output/{continent}_network_edges_{save_name}.gpkg'
-        dfEdge.to_file(fileName, driver = 'GPKG')
-    return dfEdge
+        assert filename, "To save file, filename cannot be an empty string"
+        dfNew.to_file(directory + f'output/{filename}.gpkg', driver = 'GPKG')
+
+    return dfNew
+# def create_edges_gdf(G, df, edge_attrs=None, save = False, save_name = '', directory = '', continent = ''):
+#     if edge_attrs is None:
+#         edge_attrs = ['reach_id']
+#     else:
+#         if isinstance(edge_attrs, list):
+#             edge_attrs.append('reach_id')
+#         else:
+#             edge_attrs = ['reach_id', edge_attrs]
+
+#     edges_data = []
+#     newCols = ['up_network_node', 'dn_network_node', 'parallel_path']
+#     for u, v, k, attrs in G.edges(keys=True, data=True):
+#         edge_dict = {
+#             newCols[0]: u,
+#             newCols[1]: v,
+#             newCols[2]: k
+#         }
+#         # Add selected edge attributes
+#         for attr in edge_attrs:
+#             edge_dict[attr] = attrs.get(attr)
+#         edges_data.append(edge_dict)
+    
+#     edges_gdf = pd.DataFrame(edges_data)
+
+#     checkCols = edge_attrs + newCols
+#     for ea in checkCols:
+#         if (ea != 'reach_id') & (ea in df.columns):
+#             df.drop(ea, axis = 1, inplace=True)
+
+#     dfEdge    = df.copy().merge(edges_gdf, how = 'left', on = 'reach_id')
+#     if save == True:
+#         if save_name == '':
+#             fileName = directory + f'output/{continent}_network_edges.gpkg'
+#         else:
+#             fileName = directory + f'output/{continent}_network_edges_{save_name}.gpkg'
+#         dfEdge.to_file(fileName, driver = 'GPKG')
+#     return dfEdge
 
 # -----------------------------
 # Turn network into geopackage
@@ -538,7 +564,7 @@ def get_cycles(G : nx.MultiGraph, DG : nx.MultiDiGraph, edges_gdf):
 # -----------------------------
 # Classify junctions
 # -----------------------------
-def find_junctions(G):
+def find_junctions(G, allow_wrong_junctions = False):
     """
     Find junction nodes in a MultiDiGraph based on degree criteria.
     
@@ -582,19 +608,123 @@ def find_junctions(G):
     nodeTypes = [d.get('node_type') for n, d in G.nodes(data=True)]
     nodeTypes, nodeTypeCount = np.unique(nodeTypes, return_counts=True)
 
-    if len(set(nodeTypes) & set(['N_connection', 'Bi_inflow', 'Bi_outflow'])) > 0:
-        raise TypeError(f"Wrong node connections in Graph: {nodeTypes}, {nodeTypeCount}")
+    if allow_wrong_junctions == False:
+        if len(set(nodeTypes) & set(['N_connection', 'Bi_inflow', 'Bi_outflow'])) > 0:
+            raise TypeError(f"Wrong node connections in Graph: {nodeTypes}, {nodeTypeCount}")
     
     print(*[f"{s}: {i}" for s, i in zip(nodeTypes, nodeTypeCount)], sep=", ")
 
+# -----------------------------
+# Classify only lakeflag sections
+# -----------------------------
+def classify_section_validity(edges_df, var1 = 'type', var2 = 'lakeflag'):
+    """
+    Returns a Series marking whether each section_id is valid (True/False).
+    """
+    def valid_section(sub, var1 = 'type', var2 = 'lakeflag'):
+        has_var1_good = sub[var1].isin([1, 4, 5]).any()
+        has_var2_good = sub[var2].isin([0, 2, 3]).any()
+        return has_var1_good and has_var2_good
 
+    return edges_df.groupby('path_seg')[[var1, var2]].apply(valid_section)
+
+def remove_invalid_headwater_sections(G, edges_df, section_validity):
+    """
+    Removes edges that belong to invalid sections starting at headwaters.
+    Returns updated G and edges_df.
+    # wrong spur:
+    # Ghost type: 72599200216, 81260900276
+
+    # Errors in code!!! wrong edge and node identification!!!!
+    # missing spur identification
+    """
+    invalid_sections = section_validity[~section_validity].index
+    to_remove = []
+    to_remove_net = []
+    for sec in invalid_sections:
+        sub_edges = edges_df[edges_df['path_seg'] == sec].sort_values('path_seg_pos')
+        start_node = sub_edges.iloc[0]['path_start_node']
+
+        if G.nodes[start_node]['node_type'] == 'Head_water':
+            to_remove.extend(list(zip(sub_edges['path_start_node'], sub_edges['path_end_node'])))
+            to_remove_net.extend(sub_edges[['up_network_node', 'dn_network_node']].values.tolist())
+    # print(to_remove)
+    # Remove from graph and dataframe
+    G.remove_edges_from(to_remove_net)
+    edges_df = edges_df[~edges_df.apply(lambda r: (r['path_start_node'], r['path_end_node']) in to_remove, axis=1)]
+    
+    isolated_nodes = list(nx.isolates(G))
+    G.remove_nodes_from(isolated_nodes)
+    return G, edges_df
+
+def iterative_section_cleaning(G, edges_df, classify_nodes_func, max_iter=10):
+    """
+    Iteratively remove invalid headwater sections and reclassify node types
+    until no further removals are needed.
+    """
+    for i in range(max_iter):
+        section_validity = classify_section_validity(edges_df)
+        invalid_sections = section_validity[~section_validity]
+
+        if invalid_sections.empty:
+            print(f"✅ No invalid sections remaining after {i} iteration(s).")
+            break
+
+        edge_count_before = G.number_of_edges()
+        G, edges_df = remove_invalid_headwater_sections(G, edges_df, section_validity)
+
+        # Reclassify node types using your function
+        classify_nodes_func(G, True)
+
+        if G.number_of_edges() == edge_count_before:
+            print(f"⚠️ No further removals after {i} iteration(s). Stopping.")
+            break
+
+    return G, edges_df
+
+def classify_lakeflagged_sections(G, df):
+    # Remove lake reaches
+    GRL   = G.copy()
+    dfGL  = df.copy()
+
+    GRL, dfGL = iterative_section_cleaning(GRL, dfGL, classify_nodes_func=find_junctions)
+    removed_edges = set(G.edges(keys=True)) - set(GRL.edges(keys = True))
+    for u,v,k in removed_edges:
+        G[u][v][k]['only_lake_section'] = True
+
+# -----------------------------
+# Manuall edits to SWORD
+# -----------------------------
+def manual_edits(continent, df_input):
+    if continent == 'na':
+        R     = 83150800221 # WRONG
+        T1    = 83150800071
+        newDn = 83150800061
+        df_input.loc[df_input['reach_id'] == T1, 'rch_id_dn'] = f'{newDn}'
+
+        T2 = 83150800061
+        df_input.loc[df_input['reach_id'] == T2, 'rch_id_up'] = f'{83150800071} {83150800231}'
+        df_input = df_input[df_input['reach_id'] != 83150800221]
+    if continent == 'sa':
+        # no removal
+        df_input.loc[df_input['reach_id'] == 62294500751, 'rch_id_up'] = f'{62294500761}'
+        df_input.loc[df_input['reach_id'] == 62294500761, 'rch_id_dn'] = f'{62294500751}'
+        df_input.loc[df_input['reach_id'] == 62294500791, 'rch_id_dn'] = f'{62294500781}'
+    return df_input
 # -----------------------------
 # main
 # -----------------------------
 if __name__ == "__main__":
-    # directory where inputs are stored and outputs will be stored
-    directory = '/Users/6256481/Desktop/PhD_icloud/USA_UNC/work/'
-    continent = 'na'
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--directory",required=True)
+    ap.add_argument("--continent",required=True)
+    args = ap.parse_args()
+
+
+    directory = args.directory
+    continent = args.continent
+
     # Add output folder if it does not exist
     folder_path = directory + "output"  # Define the path to the folder you want to create
     os.makedirs(folder_path, exist_ok=True)
@@ -604,24 +734,13 @@ if __name__ == "__main__":
     if not os.path.isdir(folder_path):
         raise FileNotFoundError(f"Folder '{folder_path}' does not exist.")
     
-    df_input, dfNode_input = load_sword_data(data_dir=directory + 'data', continent = continent, include_nodes = True)
+    df_input, _ = load_sword_data(data_dir=directory + 'data/', continent = continent, include_nodes = False)
 
     ################################################################
-    # Remove one SWORD REACH --> wrong and makes all other computations harder --> add back later
-    if continent == 'na':
-        R     = 83150800221 # WRONG
-        T1    = 83150800071
-        newDn = 83150800061
-        df_input.loc[df_input['reach_id'] == T1, 'rch_id_dn'] = f'{newDn}'
-        df_input.loc[df_input['reach_id'] == T1, 'rch_id_dn']
+    # manual SWORD edits
 
-        T2 = 83150800061
-        df_input.loc[df_input['reach_id'] == T2, 'rch_id_up'] = f'{83150800071} {83150800231}'
-        df_input = df_input[df_input['reach_id'] != 83150800221]
-
-
+    df_input = manual_edits(continent, df_input)
     df     = df_input.copy()
-    dfNode = dfNode_input.copy()
 
     ################################################################
     # Change str down and upstream reach identification to list with int
@@ -641,7 +760,7 @@ if __name__ == "__main__":
 
     ################################################################
     # turn nodes into a exploded dataframe
-    nodes_gdf = create_network_nodes_gdf(G, explode = True)
+    nodes_gdf = create_network_nodes_gdf(G,save = False, explode = True)
     nodes_gdf.head()
 
     ################################################################
@@ -650,7 +769,7 @@ if __name__ == "__main__":
     G, DG = create_edges(G, df.copy(), nodes_gdf)
 
     # Add network information to sword reach info
-    dfEdge = create_edges_gdf(G, df.copy(), save = False)
+    dfEdge = create_edges_gdf(G, df.copy(), save = False, directory='')
 
     ################################################################
     # Add network id to nodes and edges in network
@@ -669,9 +788,15 @@ if __name__ == "__main__":
     # Indentify sections
     sections        = network_sections(DG)
 
+    ################################################################
+    # Indentify lakeflagged sections
+    dfEdge    = create_edges_gdf(DG, dfEdge,directory= directory , save = False, )
+    classify_lakeflagged_sections(DG, dfEdge)
+    
+    ################################################################
     # turn network into node and edge dataframe
-    nodes_gdf = create_network_nodes_gdf(DG, save= True, explode = False, directory = directory)
-    dfEdge    = create_edges_gdf(DG, dfEdge, edge_attrs=['path_seg', 'path_seg_pos', 'path_start_node', 'path_end_node'], save = True, directory= directory)
+    nodes_gdf = create_network_nodes_gdf(DG, save= True, explode = False, directory = directory, continent = continent, filename= f'{continent}_network_nodes')
+    dfEdge    = create_edges_gdf(DG, dfEdge, save = True, directory= directory, filename = f'{continent}_network_edges')
 
 
     with open(directory + f"output/{continent}_MultiDirected.pkl", "wb") as f:

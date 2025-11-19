@@ -2,13 +2,15 @@
 import duckdb
 import pandas as pd
 import geopandas as gpd
-
+import numpy as np
+import statsmodels.api as sm
 
 import warnings
 import os
 import numpy as np
 from math import hypot
 from tqdm import tqdm
+import argparse
 
 import statsmodels.formula.api as smf
 
@@ -21,13 +23,13 @@ import networkx as nx
 
 
 from SWORD_graph import load_sword_data
+# from robustLME import parallel_lmme
 
 # -----------------------------
 # open SWOT files
 # -----------------------------
-def open_SWOT_files(node_ids, directory, uncertainty_threshold = None):
+def open_SWOT_files(node_ids, directory, continent, uncertainty_threshold = None):
     con = duckdb.connect(":memory:")
-    uncertainty_threshold = 0.25
     # --- Find by node_id ---
     node_df = pd.DataFrame({"node_id": node_ids})
     node_df['node_id'] = node_df['node_id'].astype('str')
@@ -36,10 +38,10 @@ def open_SWOT_files(node_ids, directory, uncertainty_threshold = None):
     ########
     # filter for threshold
     # filter out duplicate rows
-    if uncertainty_threshold is not None:
+    if uncertainty_threshold is None:
         q1 = f"""
-        SELECT DISTINCT CAST(reach_id AS BIGINT) AS reach_id, CAST(node_id AS BIGINT) AS node_id, time_str, wse_sm, wse_sm_u, cycle, pass, width, width_u
-        FROM read_parquet('{directory}data/SWOT/*_na_subset.parquet')
+        SELECT DISTINCT CAST(node_id AS BIGINT) AS node_id, time_str, wse_sm, wse_sm_u, cycle, pass, width, width_u
+        FROM read_parquet('{directory}data/SWOT/*_{continent}_subset.parquet')
         WHERE node_id IN (SELECT node_id FROM node_ids)
         ORDER BY node_id, t_start
         """
@@ -55,6 +57,21 @@ def open_SWOT_files(node_ids, directory, uncertainty_threshold = None):
     df_nodes_in['cyclePass'] = df_nodes_in.groupby(['cycle', 'pass']).ngroup()
     return df_nodes_in
 
+
+def df_to_parquet_duckdb_snappy(df, path):
+    duckdb.query(f"""
+        COPY (
+            SELECT
+                node_id,
+                strptime(replace(time_str, 'Z', '+00:00'),
+                         '%Y-%m-%dT%H:%M:%S%z') AS time_ts,
+                wse_sm, wse_sm_u, cycle, pass, width, width_u,
+                cyclePass, junction_id,
+                section_id, reach_id, distance, section_node_size, pass_size
+            FROM df
+        ) 
+        TO '{path}' (FORMAT PARQUET, COMPRESSION 'SNAPPY');
+    """)
 # -----------------------------
 # Calculate relative distance from junction to SWORD nodes
 # -----------------------------
@@ -230,7 +247,7 @@ def add_end_rows(df):
 
         # Reverse the direction and slope values
         mirrored['slope']  = -mirrored['slope']
-        mirrored['slopeF'] = 1 - mirrored['slopeF']
+        mirrored['slopeF'] = -mirrored['slopeF']
 
         # 6️⃣ Update junction_id logic
         # If original is Head_water, mirrored junction_id = path_start_node
@@ -262,7 +279,7 @@ def identify_up_down_network_nodes(df):
     merged = pd.merge(df_up, df_down, on='section_id', how='outer')
 
     # Handle NaN slope sections
-    df_nan = df.loc[df['slope'].isna(), ['section_id', 'junction_id', 'confidence', 'area','distance','slopeF', 'SE', 'convergence', 'slopeP']] 
+    df_nan = df.loc[df['slope'].isna(), ['section_id', 'junction_id', 'confidence', 'area','distance','slopeF', 'SE']] 
     
     # For NaN slopes: assume first is upstream, second is downstream
     df_nan_up   = df_nan.groupby('section_id').nth(0).rename(columns={'junction_id': 'upstream_node'})
@@ -366,45 +383,7 @@ def lme_tuning(D, center = False, scale = False, ignore_warnigs = True):
     complexity = np.array([0,1])
     aics, conv, modeldesign = np.zeros(len(modelSetup)), np.zeros(len(modelSetup), dtype = bool), np.zeros(len(modelSetup), dtype = object)
 
-    # for i,ms in enumerate(modelSetup):
 
-    #     if ms[0] == 1:
-    #         fixed = 'z ~ x'
-    #     else:
-    #         fixed = 'z ~ x + x2'
-    #     if ignore_warnigs:  # your condition here
-    #         with warnings.catch_warnings():
-    #             # warnings.simplefilter("ignore", category=ConvergenceWarning)
-    #             warnings.simplefilter("ignore")
-    #             model = smf.mixedlm(fixed, data, groups=data["time"], re_formula=ms[1])
-    #             fit = model.fit(reml=False)
-    #     else:
-    #         model = smf.mixedlm(fixed, data, groups=data["time"], re_formula=ms[1])
-    #         fit = model.fit(reml=False)
-
-    #     modeldesign[i] = model
-    #     aics[i] = float(fit.aic)
-    #     conv[i] = getattr(fit, "converged", None)
-    
-
-    # if all(conv ==False):
-    #     best_idx = 0
-    #     convergence = False
-    # else:
-    #     # select best performing model
-    #     modelSetup  = np.array(modelSetup)[conv]
-    #     scores      = aics[conv]
-    #     modeldesign = modeldesign[conv]
-    #     # Step 1: find the index of the minimum score
-    #     min_score_idx = np.argmin(scores)
-    #     min_score = scores[min_score_idx]
-
-    #     # Step 2: find candidates within 10 units of the minimum score
-    #     candidates = np.where(scores <= min_score + 10)[0]
-
-    #     # Step 3: among candidates, find the one with the lowest complexity
-    #     best_idx = candidates[np.argmin(complexity[candidates])]
-    #     convergence = True
 
     if ignore_warnigs:  # your condition here
         with warnings.catch_warnings():
@@ -534,7 +513,420 @@ def junction_slope_calc(juns, df, directory, returndf = True, save = True):
     
     if returndf == True:
         return results
-    
+
+def slope_OLS(data,section, **kwargs):
+
+    #   X = sm.add_constant(data["distance"])
+    #   if data['cyclePass'].nunique() == 1:
+    #         ols = sm.OLS(data["wse_sm"], X).fit(cov_type="HC0")
+    #   else:
+    #         ols = sm.OLS(data["wse_sm"], X).fit(cov_type="cluster", cov_kwds={"groups": data["cyclePass"]})
+
+      results = []
+      for g, df_g in data.groupby("cyclePass"):
+            if len(df_g) > 2:  # avoid degenerate groups
+                  Xg = sm.add_constant(df_g["distance"])
+                  fit_g = sm.OLS(df_g["wse_sm"], Xg).fit()
+                  results.append({
+                        "cyclePass": g,
+                        "slope": fit_g.params["distance"],
+                        "se": fit_g.bse["distance"],
+                        "r2": fit_g.rsquared,
+                        "n": len(df_g),
+                        'intercept':fit_g.params["const"]
+                  })
+      group_slopes      = pd.DataFrame(results)
+      
+
+      # overall summary
+      if len(results) > 0:
+        # frac_positive = np.mean(group_slopes["slope"] > 0)
+        # median_slope = np.median(group_slopes["slope"])
+
+        weighted_slope    = np.average(group_slopes['slope'], weights = group_slopes['n'])
+        weighted_fraction = np.average(np.sign(group_slopes['slope']), weights = group_slopes['n'])
+        weighted_se       = np.average(np.sign(group_slopes['se']), weights = group_slopes['n'])
+        weighted_int       = np.average(np.sign(group_slopes['intercept']), weights = group_slopes['n'])
+      else:
+            weighted_slope = weighted_fraction = weighted_se =weighted_int = np.nan
+
+      if 'print' in kwargs:
+            if kwargs['print'] == True:
+                  print("Global (clustered) slope:")
+                  print(f"β = {ols.params['distance']:.6f} ± {ols.bse['distance']:.6f}")
+                  print(f"95% CI = ({ols.conf_int().loc['distance',0]:.6f}, "
+                        f"{ols.conf_int().loc['distance',1]:.6f})")
+                  print(f"t = {ols.tvalues['distance']:.2f},  p = {ols.pvalues['distance']:.3g}")
+
+                  print(f"Fraction of positive slopes: {frac_positive:.2%}")
+                  print(f"Median slope: {median_slope:.6f}")
+      if 'intercept' in kwargs:
+          resultDict = {
+            'section_id': section,
+            'junction_id': data['junction_id'].iloc[0],
+            'slope':weighted_slope,
+            'SE':weighted_se,
+            'slopeF':weighted_fraction, 
+            'slopeP':0,
+            'convergence':True,
+            'intercept': weighted_int
+            }
+      else:
+          resultDict = {
+            'section_id': section,
+            'junction_id': data['junction_id'].iloc[0],
+            'slope':weighted_slope,
+            'SE':weighted_se,
+            'slopeF':weighted_fraction, 
+            'slopeP':0,
+            'convergence':True,}
+    #   print(resultDict)
+      return resultDict
+
+def run_OLS(data, **kwargs):
+      unique_sections = (
+            data.drop_duplicates(["section_id", "cyclePass", "node_id"])
+            .query("pass_size > 2")[["junction_id", "section_id", "distance", "wse_sm", 'cyclePass', 'pass_size']]
+      )
+      # print('parallel_lmme 3')
+      groups = unique_sections.groupby("section_id")
+      results = []
+      for s, g in tqdm(groups):
+            if 'intercept' in kwargs:
+                results.append(slope_OLS(g,s, intercept = kwargs['intercept']))
+            else:
+                results.append(slope_OLS(g,s))
+      results_df = pd.DataFrame(results)
+
+
+      jun_sections = (
+            data.sort_values(["junction_id", "section_id", "distance"], ascending=False)
+            [["junction_id", "section_id", "distance"]]
+            .drop_duplicates(["junction_id", "section_id"])
+            )
+
+      merged = jun_sections.merge(
+      results_df.rename(columns={"junction_id": "junction_id_src"}), on="section_id", how="left"
+      )
+      mask = merged["slope"].notna() & (merged["junction_id"] != merged["junction_id_src"])
+      merged.loc[mask, "slope"] *= -1
+      merged.loc[mask, "slopeF"] *= -1
+      merged.drop(columns=["junction_id_src"], inplace=True)
+      return merged
+
+
+def compute_clean_slopes(df):
+    con = duckdb.connect()
+    con.register("df", df)
+
+    # STEP 1 — initial section-level stats (unchanged)
+    con.execute("""
+        CREATE OR REPLACE TABLE section_stats AS
+        WITH cycle_groups AS (
+            SELECT
+                junction_id,
+                section_id,
+                cyclePass,
+                COUNT(*) AS n_obs,
+                MAX(distance) AS max_dist,
+                CASE WHEN COUNT(*) > 2
+                     THEN regr_slope(wse_sm, distance)
+                     ELSE NULL
+                END AS slope,
+                CASE WHEN COUNT(*) > 2
+                     THEN regr_intercept(wse_sm, distance)
+                     ELSE NULL
+                END AS intercept
+            FROM df
+            GROUP BY junction_id, section_id, cyclePass
+        ),
+        section_agg AS (
+            SELECT
+                junction_id,
+                section_id,
+                MAX(max_dist) AS max_distance,
+                SUM(n_obs) AS sum_w,
+                SUM(n_obs * slope) AS sum_wx,
+                SUM(n_obs * slope * slope) AS sum_wx2,
+                SUM(n_obs * intercept) AS sum_wb0,
+                SUM(
+                    n_obs *
+                    CASE
+                        WHEN slope > 0 THEN 1
+                        WHEN slope < 0 THEN -1
+                        ELSE 0
+                    END
+                ) / SUM(n_obs) AS slopeF
+            FROM cycle_groups
+            GROUP BY junction_id, section_id
+        )
+        SELECT
+            junction_id,
+            section_id,
+            max_distance AS distance,
+            (sum_wx / sum_w) AS slope,
+            sqrt(
+                GREATEST(
+                    sum_wx2 / sum_w - POWER(sum_wx / sum_w, 2),
+                    0
+                )
+            ) AS SE,
+            (sum_wb0 / sum_w) AS intercept,
+            slopeF
+        FROM section_agg
+    """)
+
+    # STEP 2 — per-cyclePass slopes + per-section MAD
+    con.execute("""
+        CREATE OR REPLACE TABLE cycle_slopes AS
+        WITH slopes AS (
+            SELECT
+                junction_id,
+                section_id,
+                cyclePass,
+                COUNT(*) AS n_obs,
+                CASE WHEN COUNT(*) > 2
+                     THEN regr_slope(wse_sm, distance)
+                     ELSE NULL
+                END AS slope
+            FROM df
+            GROUP BY junction_id, section_id, cyclePass
+        ),
+        m AS (
+            SELECT
+                *,
+                median(slope) FILTER (WHERE slope IS NOT NULL)
+                    OVER (PARTITION BY junction_id, section_id) AS med_slope
+            FROM slopes
+        ),
+        mad_calc AS (
+            SELECT
+                *,
+                abs(slope - med_slope) AS abs_dev,
+                median(abs(slope - med_slope))
+                    FILTER (WHERE abs(slope - med_slope) IS NOT NULL)
+                    OVER (PARTITION BY junction_id, section_id) AS mad_slope
+            FROM m
+        )
+        SELECT
+            *,
+            CASE WHEN mad_slope IS NULL OR mad_slope = 0 THEN NULL
+                 ELSE abs_dev / (mad_slope * 1.4826)
+            END AS mad_score
+        FROM mad_calc
+    """)
+
+    # STEP 3 — outlier cyclePasses (section-local MAD + sign/slopeF rules)
+    con.execute("""
+        CREATE OR REPLACE TABLE outliers AS
+        SELECT
+            cs.junction_id,
+            cs.section_id,
+            cs.cyclePass,
+            cs.slope,
+            cs.mad_score,
+            ss.slopeF
+        FROM cycle_slopes cs
+        JOIN section_stats ss USING (junction_id, section_id)
+        WHERE cs.slope IS NOT NULL
+          AND cs.mad_score > 3.5
+          AND SIGN(cs.slope) <> SIGN(ss.slopeF)
+          AND ABS(ss.slopeF) > 0.3
+    """)
+
+    # STEP 4 — filter df by removing only those outlier cyclePasses
+    con.execute("""
+        CREATE OR REPLACE TABLE df_filtered AS
+        SELECT *
+        FROM df
+        WHERE (junction_id, section_id, cyclePass) NOT IN (
+            SELECT junction_id, section_id, cyclePass FROM outliers
+        )
+    """)
+
+    # STEP 5 — recompute section-level stats on filtered data, preserving all sections
+    con.execute("""
+            CREATE OR REPLACE TABLE section_stats_clean AS
+            WITH
+            section_ids AS (
+                SELECT DISTINCT junction_id, section_id FROM df
+            ),
+
+            -- 1) TRUE max distance from raw (unfiltered) data
+            true_max_dist AS (
+                SELECT
+                    junction_id,
+                    section_id,
+                    MAX(distance) AS true_max_distance
+                FROM df
+                GROUP BY junction_id, section_id
+            ),
+
+            cycle_groups AS (
+                SELECT
+                    junction_id,
+                    section_id,
+                    cyclePass,
+                    COUNT(*) AS n_obs,
+                    MAX(distance) AS max_dist,
+                    CASE WHEN COUNT(*) > 2
+                        THEN regr_slope(wse_sm, distance)
+                        ELSE NULL
+                    END AS slope,
+                    CASE WHEN COUNT(*) > 2
+                        THEN regr_intercept(wse_sm, distance)
+                        ELSE NULL
+                    END AS intercept
+                FROM df_filtered
+                GROUP BY junction_id, section_id, cyclePass
+            ),
+
+            cycle_agg AS (
+                SELECT
+                    s.junction_id,
+                    s.section_id,
+                    MAX(c.max_dist) AS max_distance,
+                    SUM(c.n_obs) AS sum_w,
+                    SUM(c.n_obs * c.slope) AS sum_wx,
+                    SUM(c.n_obs * c.slope * c.slope) AS sum_wx2,
+                    SUM(c.n_obs * c.intercept) AS sum_wb0,
+                    SUM(
+                        c.n_obs *
+                        CASE
+                            WHEN c.slope > 0 THEN 1
+                            WHEN c.slope < 0 THEN -1
+                            ELSE 0
+                        END
+                    ) AS signed_sum,
+                    SUM(c.n_obs) AS total_w
+                FROM section_ids s
+                LEFT JOIN cycle_groups c
+                    ON s.junction_id = c.junction_id
+                AND s.section_id = c.section_id
+                GROUP BY s.junction_id, s.section_id
+            )
+
+            SELECT
+                ca.junction_id,
+                ca.section_id,
+
+                -- use TRUE max distance before filtering
+                tmd.true_max_distance AS distance,
+
+                CASE WHEN sum_w IS NULL OR sum_w = 0 THEN NULL
+                    ELSE (sum_wx / sum_w)
+                END AS slope,
+
+                CASE WHEN sum_w IS NULL OR sum_w = 0 THEN NULL
+                    ELSE sqrt(GREATEST(sum_wx2 / sum_w - POWER(sum_wx / sum_w, 2), 0))
+                END AS SE,
+
+                CASE WHEN sum_w IS NULL OR sum_w = 0 THEN NULL
+                    ELSE (sum_wb0 / sum_w)
+                END AS intercept,
+
+                CASE WHEN total_w IS NULL OR total_w = 0 THEN 0
+                    ELSE signed_sum / total_w
+                END AS slopeF,
+
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM outliers o
+                    WHERE o.junction_id = ca.junction_id
+                    AND o.section_id = ca.section_id
+                )
+                THEN TRUE ELSE FALSE END AS outlier_removed_flag
+
+            FROM cycle_agg ca
+            LEFT JOIN true_max_dist tmd
+                ON ca.junction_id = tmd.junction_id
+            AND ca.section_id = tmd.section_id;
+
+    """)
+
+    return {
+        # "section_stats_original": con.table("section_stats").fetchdf(),
+        # "cycle_slopes": con.table("cycle_slopes").fetchdf(),
+        # "outliers": con.table("outliers").fetchdf(),
+        "section_stats_clean": con.table("section_stats_clean").fetchdf(),
+        # "df_filtered": con.table("df_filtered").fetchdf()
+    }
+
+
+
+
+def duckdb_ols_slope(df):    
+    result = duckdb.query("""
+    WITH all_groups AS (
+        SELECT
+            junction_id,
+            section_id,
+            cyclePass,
+            MAX(distance) AS max_dist,
+            COUNT(*) AS n_obs
+        FROM df
+        GROUP BY junction_id, section_id, cyclePass
+    ),
+    regression_groups AS (
+        SELECT
+            junction_id,
+            section_id,
+            cyclePass,
+            regr_slope(wse_sm, distance) AS slope,
+            regr_intercept(wse_sm, distance) AS intercept,
+            COUNT(*) AS n_obs
+        FROM df
+        GROUP BY junction_id, section_id, cyclePass
+        HAVING COUNT(*) > 2
+    ),
+    group_stats AS (
+        SELECT
+            a.junction_id,
+            a.section_id,
+            a.cyclePass,
+            a.max_dist,
+            COALESCE(r.slope, NULL) AS slope,
+            COALESCE(r.intercept, NULL) AS intercept,
+            a.n_obs
+        FROM all_groups a
+        LEFT JOIN regression_groups r
+        USING (junction_id, section_id, cyclePass)
+    ),
+    section_agg AS (
+        SELECT
+            junction_id,
+            section_id,
+            MAX(max_dist) AS max_distance,
+            SUM(n_obs) AS sum_w,
+            SUM(n_obs * slope) AS sum_wx,
+            SUM(n_obs * slope * slope) AS sum_wx2,
+            SUM(n_obs * intercept) AS sum_wb0,
+            SUM(n_obs * CASE WHEN slope > 0 THEN 1
+                            WHEN slope < 0 THEN -1
+                            ELSE 0 END) / SUM(n_obs) AS weighted_signed_fraction
+        FROM group_stats
+        GROUP BY junction_id, section_id
+    )
+    SELECT
+        junction_id,
+        section_id,
+        max_distance AS distance,
+        (sum_wx / sum_w) AS slope,
+        sqrt(GREATEST(sum_wx2 / sum_w - (sum_wx / sum_w) * (sum_wx / sum_w), 0)) AS SE,
+        (sum_wb0 / sum_w) AS intercept,
+        weighted_signed_fraction AS slopeF,
+        0 AS slopeP,
+        CASE WHEN sum_wx / sum_w IS NULL THEN FALSE ELSE TRUE END AS convergence
+    FROM section_agg
+    ORDER BY junction_id, section_id
+    """).to_df()
+
+
+    result["opposite_sign"] = ((result["slope"] * result["slopeF"]) < 0) & (result["slopeF"].abs() > 0.3)
+    outlier_candidates = result[result['opposite_sign'] == True]
+
+
+
+    return result
 # -----------------------------
 # Change from MultiGraph to Graph
 # -----------------------------
@@ -703,7 +1095,7 @@ def multigraph_to_collapsed_graph(G, directory, continent):
         pickle.dump(H, f)
     
 # -----------------------------
-# 
+# Get relative node junction distances
 # -----------------------------
 def merge_SWOT_node_distance(df_swot_nodes, dfNode, dfNetworkEdge, dfNetworkNode):
     ################################################################
@@ -722,13 +1114,7 @@ def merge_SWOT_node_distance(df_swot_nodes, dfNode, dfNetworkEdge, dfNetworkNode
 
     df_swot_nodes.loc[df_swot_nodes['pass_size'].isna(), 'pass_size'] = 0
 
-    df_swot_nodes['x']    = df_swot_nodes['distance']
-    df_swot_nodes['z']    = df_swot_nodes['wse_sm']
-    df_swot_nodes['time'] = df_swot_nodes['cyclePass']
-    df_swot_nodes['x2']   = df_swot_nodes['distance']**2
 
-    df_swot_nodes['mu'] = df_swot_nodes.groupby(['junction_id', 'section_id'])['distance'].transform('mean')
-    df_swot_nodes['s']  = df_swot_nodes.groupby(['junction_id', 'section_id'])['distance'].transform('std')
     return df_swot_nodes
 # -----------------------------
 # Create Graph from slope SWORD Graph with SWOT slope information
@@ -753,7 +1139,7 @@ def create_slopeGraph(dfTSingle, directory, continent):
     for _, row in dfTSingle.iterrows():
         edge_key = row["section_id"]
         edge_attr = row[['section_id', 'upstream_node', 'downstream_node', 'confidence', 'area', 'distance',
-                         'UD_slope', 'DU_slope','slopeF', 'SE', 'convergence', 'slopeP']].to_dict() # add distance
+                         'UD_slope', 'DU_slope','slopeF', 'SE']].to_dict() # add distance
         if edge_attr['confidence'] == 'U':
             edge_attr['upstream_node'] = np.nan
             edge_attr['downstream_node'] = np.nan
@@ -787,12 +1173,14 @@ def merge_SWOT_SWORD(dfNetworkNode, dfNetworkEdge, dfSwotSlope, slopeFractionThr
                                 , left_on = 'section_id', right_on = 'path_seg', how = 'left').drop('path_seg', axis = 1)
 
 
-        conditions = [
-            (dfT['convergence'] == False),
-            (dfT['slopeF'] < slopeFractionThreshold[0]) | (dfT['slopeF'] > slopeFractionThreshold[1])
-            ]
-        choices = ['U', 'R']
-        dfT['confidence'] = np.select(conditions, choices, default='U')
+        # conditions = [
+        #     (dfT['slopeF'] < slopeFractionThreshold[0]) | (dfT['slopeF'] > slopeFractionThreshold[1])
+        #     ]
+        # choices = ['U', 'R']
+        # dfT['confidence'] = np.select(conditions, choices, default='U')
+        
+        dfT['confidence'] = 'U'
+        dfT.loc[(dfT['slopeF'] < slopeFractionThreshold[0]) | (dfT['slopeF'] > slopeFractionThreshold[1]), 'confidence'] = 'R'
 
 
         dfT['area'] = np.where(
@@ -806,11 +1194,19 @@ def merge_SWOT_SWORD(dfNetworkNode, dfNetworkEdge, dfSwotSlope, slopeFractionThr
 # main
 # -----------------------------
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir",required=True)
+    ap.add_argument("--continent",required=True)
+    ap.add_argument("--fraction_low",type=float,default=0.2)
+    ap.add_argument("--fraction_high",type=float,default=8)
 
-    directory = "/Users/6256481/Desktop/PhD_icloud/USA_UNC/work/"
-    continent = 'na'
+    args = ap.parse_args()
 
-    slopeFractionThreshold = [0.4,0.6]
+
+    directory = args.dir
+    continent = args.continent
+
+    slopeFractionThreshold = [args.fraction_low, args.fraction_high]
     # Check if data/SWOT folder exists: Should contain SWORD data and SWOT data
     folder_path = directory + "data/SWOT"
     if not os.path.isdir(folder_path):
@@ -818,7 +1214,7 @@ if __name__ == "__main__":
 
     ################################################################
     # Open files
-    df, dfNode = load_sword_data(data_dir=directory + 'data', continent = continent, include_nodes = True)
+    df, dfNode = load_sword_data(data_dir=directory + 'data/', continent = continent, include_nodes = True)
 
     dfNetworkNode = gpd.read_file(directory + f'output/{continent}_network_nodes.gpkg')
     dfNetworkEdge = gpd.read_file(directory + f'output/{continent}_network_edges.gpkg')
@@ -826,21 +1222,25 @@ if __name__ == "__main__":
 
     ################################################################
     # Transform SWOT files
-    df_swot_nodes = open_SWOT_files(dfNode['node_id'].to_list(), directory, uncertainty_threshold = None)
+    df_swot_nodes = open_SWOT_files(dfNode['node_id'].to_list(), directory,continent=continent, uncertainty_threshold = None)
+    print(f"Number of swot nodes in file: {df_swot_nodes.shape[0]}")
     df_swot_nodes = merge_SWOT_node_distance(df_swot_nodes, dfNode, dfNetworkEdge, dfNetworkNode)
-
+    print(f"Number of swot nodes in file after merge: {df_swot_nodes.shape[0]}")
+    df_to_parquet_duckdb_snappy(df_swot_nodes, directory + f"output/{continent}/{continent}_swot_nodes.parquet")
 
     ################################################################
     # Calculate SWOT Junction slopes
-    swotSlopeFile = directory + f'output/{continent}_junction_slope_values.csv'
-    if os.path.exists(swotSlopeFile):
-        dfSwotSlope = pd.read_csv(swotSlopeFile)
-        print('Open SWOT files')
-    else:
-        juns        = df_swot_nodes['junction_id'].unique()
-        dfSwotSlope = junction_slope_calc(juns, df_swot_nodes, directory, returndf = True, save = True)
-
+    # juns        = df_swot_nodes['junction_id'].unique()
+    # dfSwotSlope = junction_slope_calc(juns, df_swot_nodes, directory, returndf = True, save = True)
+    # print('start parallel lmme')
+    # dfSwotSlope = parallel_lmme(df_swot_nodes, returndf=True, save = True, continent = continent, directory = directory)   
+    # dfSwotSlope = run_OLS(df_swot_nodes)
     
+    #  dfSwotSlope = duckdb_ols_slope(df_swot_nodes)
+    
+    result = compute_clean_slopes(df_swot_nodes)
+    dfSwotSlope = result["section_stats_clean"]
+    dfSwotSlope.to_csv(directory + f'output/{continent}/{continent}_swot_slopes.csv')
 
     ################################################################
     # Calculate SWOT Junction slopes
